@@ -106,6 +106,14 @@ acquire_session_operation_lock() {
   export POLARIS_SESSION_OPERATION_LOCK_HELD=1
 }
 
+monotonic_centiseconds() {
+  local uptime seconds fraction
+  read -r uptime _ </proc/uptime || return 1
+  seconds=${uptime%.*}
+  fraction=${uptime#*.}
+  printf '%s\n' "$((10#$seconds * 100 + 10#$fraction))"
+}
+
 run_without_session_operation_lock() {
   exec 7>&-
   unset POLARIS_SESSION_OPERATION_LOCK_HELD
@@ -875,7 +883,7 @@ case "${1:-}" in
     if [ -e "$session_state_file" ] || [ -s "$session_id_file" ] || [ -f "$rt/polaris-gamescope-wsi-nested" ]; then
       echo "polaris-gamescope-session: complete prior session recovery before new launch" >&2
       # Re-exec via bash so a non-executable script path still works when $0 is the .sh file.
-      if ! POLARIS_SESSION_INSTANCE_ID='' bash "$0" stop; then
+      if ! POLARIS_SESSION_INSTANCE_ID='' bash "$0" stop --before-launch; then
         echo "polaris-gamescope-session: prior session recovery failed; retaining its exact claim" >&2
         exit 1
       fi
@@ -1487,8 +1495,19 @@ case "${1:-}" in
           echo "polaris-gamescope-session: failed to start idle gamescope; retaining restore-idle claim" >&2
           exit 1
         fi
+        # Launch recovery has the start budget. Give the same restore-idle
+        # claim time to complete without repeating teardown or starting idle again.
+        idle_wait_steps=100
+        if [ "${2:-}" = --before-launch ]; then
+          idle_wait_steps=300
+        fi
+        idle_wait_steps=${POLARIS_IDLE_WAIT_STEPS:-$idle_wait_steps}
+        idle_deadline=$(monotonic_centiseconds) || exit 1
+        idle_deadline=$((idle_deadline + 10 * idle_wait_steps))
         idle_ready=0
-        for _ in $(seq 1 "${POLARIS_IDLE_WAIT_STEPS:-100}"); do
+        while :; do
+          idle_now=$(monotonic_centiseconds) || exit 1
+          ((idle_now < idle_deadline)) || break
           if polaris_validate_marker "$marker" idle \
               && polaris_marker_owns_socket "$marker" "$rt/gamescope-0" idle \
               && polaris_write_runtime_env "$marker" gamescope-0 idle "$rt" 2>/dev/null; then

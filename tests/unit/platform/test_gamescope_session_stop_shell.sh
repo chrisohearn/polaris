@@ -24,7 +24,13 @@ polaris_xwayland_pid() { [ -e "$POLARIS_PROC_ROOT/$1/xwayland" ]; }
 polaris_validate_marker() {
   case "${2:-}" in
     nested) [ "${NESTED_VALID:-0}" = 1 ] && [ ! -e "$POLARIS_ACTIONS.nested-stopped" ] ;;
-    idle) [ "${IDLE_VALID:-0}" = 1 ] ;;
+    idle)
+      [ "${IDLE_VALID:-0}" = 1 ] || return 1
+      if [ -n "${IDLE_READY_AFTER:-}" ]; then
+        printf 'idle-probe\n' >>"$POLARIS_ACTIONS"
+        [ "$(grep -cx idle-probe "$POLARIS_ACTIONS")" -ge "$IDLE_READY_AFTER" ]
+      fi
+      ;;
     *) return 1 ;;
   esac
 }
@@ -125,7 +131,7 @@ run_stop() {
     POLARIS_XWAYLAND_PGREP_STATUS="${POLARIS_XWAYLAND_PGREP_STATUS:-0}" \
     POLARIS_STEAM_TERM_STEPS=1 POLARIS_STEAM_KILL_STEPS=1 \
     POLARIS_XWAYLAND_TERM_STEPS=1 POLARIS_XWAYLAND_KILL_STEPS=1 \
-    POLARIS_IDLE_WAIT_STEPS=2 POLARIS_PORTAL_WAIT_STEPS=2 \
+    POLARIS_IDLE_WAIT_STEPS="${IDLE_WAIT_STEPS-2}" POLARIS_PORTAL_WAIT_STEPS=2 \
     NESTED_VALID="${NESTED_VALID:-0}" STOP_OK="${STOP_OK:-0}" \
     STOP_DELAY="${STOP_DELAY:-}" \
     STEAM_IGNORES_TERM="${STEAM_IGNORES_TERM:-0}" \
@@ -140,7 +146,8 @@ run_stop() {
     PORTAL_READY="${PORTAL_READY:-1}" \
     IDLE_LOAD_STATE="${IDLE_LOAD_STATE:-loaded}" \
     PORTAL_LOAD_STATE="${PORTAL_LOAD_STATE:-loaded}" \
-    bash "$script" stop
+    IDLE_READY_AFTER="${IDLE_READY_AFTER:-}" \
+    bash "$script" stop "$@"
 }
 reset_state() {
   rm -rf "$work/run"/*
@@ -184,6 +191,28 @@ NESTED_VALID=0 RECLAIM_OK=1 STOP_OK=0 IDLE_VALID=1 IDLE_OWNS_SOCKET=1 WRITE_ENV_
 grep -qx 'reclaim' "$actions" || fail "dead nested did not reclaim orphan sockets"
 ! grep -qx 'stop-nested' "$actions" || fail "dead nested attempted exact stop-nested"
 grep -qx 'unmask-idle' "$actions" || fail "dead nested did not unmask idle"
+
+# Launch recovery waits for a late idle owner in the same call and consumes
+# the claim once. Fixture readiness advances by probe count.
+reset_state
+NESTED_VALID=1 STOP_OK=1 IDLE_VALID=1 IDLE_READY_AFTER=105 IDLE_WAIT_STEPS= \
+  IDLE_OWNS_SOCKET=1 WRITE_ENV_OK=1 run_stop --before-launch >/dev/null 2>&1 ||
+  fail "late idle owner did not complete launch recovery"
+run_stop --before-launch >/dev/null 2>&1 || fail "completed recovery was not idempotent"
+[ "$(grep -cx stop-nested "$actions")" = 1 ] || fail "late recovery repeated teardown"
+[ "$(grep -cx 'systemctl --user start polaris-gamescope-idle.service' "$actions")" = 1 ] ||
+  fail "late recovery started idle more than once"
+[ ! -e "$work/run/polaris-gamescope-wsi-nested" ] || fail "late recovery left a claim"
+
+# A valid marker for a foreign socket does not authorize the idle handoff.
+reset_state
+if NESTED_VALID=1 STOP_OK=1 IDLE_VALID=1 IDLE_OWNS_SOCKET=0 WRITE_ENV_OK=1 \
+    run_stop --before-launch >/dev/null 2>&1; then
+  fail "foreign idle socket completed launch recovery"
+fi
+[ "$(<"$work/run/polaris-gamescope-wsi-nested")" = restore-idle ] ||
+  fail "foreign idle socket lost the recovery claim"
+! grep -qx write-idle-env "$actions" || fail "foreign idle socket published an environment"
 
 # A failed idle handoff retains restore-idle state for a safe retry.
 reset_state

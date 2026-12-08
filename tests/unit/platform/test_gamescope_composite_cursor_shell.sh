@@ -293,4 +293,11 @@ for launcher in idle session; do
   fi
 done
 
+# Verify the nested launch still forwards the client's HDR and 5.1 surround choices.
+run_launcher session patched POLARIS_CLIENT_HDR=true POLARIS_CLIENT_AUDIO_CONFIGURATION=5.1
+awk '$0 == "--" { exit } { print }' "$args" | grep -qxF -- --hdr-enabled ||
+  fail "HDR client launch omitted the HDR compositor option"
+grep -Fq 'audio_cfg=5.1 → sink=sink-sunshine-surround51' "$launcher_log" ||
+  fail "5.1 surround client launch did not select the 5.1 sink"
+
 printf 'PASS: gamescope composite cursor probe\n'
